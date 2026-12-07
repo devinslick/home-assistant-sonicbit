@@ -31,7 +31,7 @@ STEP_USER_SCHEMA = vol.Schema(
 )
 
 
-def _test_credentials(email: str, password: str, config_dir: str) -> None:
+def _test_credentials(email: str, password: str) -> None:
     """Attempt to authenticate with SonicBit (blocking).
 
     Raises an exception if authentication fails so the config flow can
@@ -39,14 +39,10 @@ def _test_credentials(email: str, password: str, config_dir: str) -> None:
     """
     from sonicbit import SonicBit  # noqa: PLC0415
 
-    from .compat import apply_sonicbit_patches  # noqa: PLC0415
-    from .token_handler import HATokenHandler
-
-    apply_sonicbit_patches()
-    handler = HATokenHandler(config_dir, "validation")
-    client = SonicBit(email=email, password=password, token_handler=handler)
-    # A lightweight call to confirm credentials are accepted
-    client.get_user_details()
+    # sonicbit >= 0.4.0: standalone login check against /api/auth/login.
+    # The old client + account-probe call is gone — the 2026 API has
+    # no account-read endpoint.
+    SonicBit.login(email, password)
 
 
 class SonicBitConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -70,7 +66,6 @@ class SonicBitConfigFlow(ConfigFlow, domain=DOMAIN):
                     _test_credentials,
                     user_input[CONF_EMAIL],
                     user_input[CONF_PASSWORD],
-                    self.hass.config.config_dir,
                 )
             except HomeAssistantError:
                 raise

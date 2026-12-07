@@ -31,7 +31,6 @@ from .const import (
     STATUS_ERROR,
     STATUS_IDLE,
 )
-from .token_handler import HATokenHandler
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -110,29 +109,13 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._client is None:
             from sonicbit import SonicBit  # noqa: PLC0415
 
-            self._patch_sonicbit_models()
-            handler = HATokenHandler(
-                self.hass.config.config_dir,
-                self._entry.entry_id,
-            )
+            # sonicbit >= 0.4.0 manages auth itself via the sb_jwt session
+            # cookie (re-login on 401); no token handler is used anymore.
             self._client = SonicBit(
                 email=self._email,
                 password=self._password,
-                token_handler=handler,
             )
         return self._client
-
-    @staticmethod
-    def _patch_sonicbit_models() -> None:
-        """Apply sonicbit SDK compatibility patches before the client is used.
-
-        Delegates to :func:`.compat.apply_sonicbit_patches` which patches all
-        known model fields where the live API returns a different type than the
-        SDK model declares (e.g. int instead of str).
-        """
-        from .compat import apply_sonicbit_patches  # noqa: PLC0415
-
-        apply_sonicbit_patches()
 
     # ------------------------------------------------------------------
     # DataUpdateCoordinator hook – runs every POLL_INTERVAL seconds
@@ -541,7 +524,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from sonicbit.models.path_info import PathInfo  # noqa: PLC0415
 
         path = (
-            PathInfo.from_path_key(self._remote_folder)
+            PathInfo.from_path_key(self._remote_folder.lstrip("/"))
             if self._remote_folder
             else PathInfo.root()
         )
@@ -553,7 +536,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from sonicbit.models.path_info import PathInfo  # noqa: PLC0415
 
         path = (
-            PathInfo.from_path_key(self._remote_folder)
+            PathInfo.from_path_key(self._remote_folder.lstrip("/"))
             if self._remote_folder
             else PathInfo.root()
         )
@@ -579,7 +562,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         client = self._get_client()
 
         list_path = (
-            PathInfo.from_path_key(self._remote_folder)
+            PathInfo.from_path_key(self._remote_folder.lstrip("/"))
             if self._remote_folder
             else PathInfo.root()
         )
@@ -600,7 +583,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
 
-        for item in file_list.result:
+        for item in file_list.items:
             if item.name == torrent_name:
                 try:
                     ok = client.delete_file(item, is_directory=item.is_directory)
