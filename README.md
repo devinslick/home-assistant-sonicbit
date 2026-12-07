@@ -34,11 +34,13 @@ The switch state is persisted across Home Assistant restarts.
 
 ## Requirements
 
-- Home Assistant 2024.1 or newer
+- Home Assistant 2024.6 or newer
 - A [SonicBit](https://sonicb.it/) account
 - The `/media` folder (or your chosen path) must be writable by the Home Assistant process
 
 ## Installation
+
+<!-- ha-marketplace:exclude-start -->
 
 ### Via HACS (recommended)
 
@@ -53,6 +55,8 @@ The switch state is persisted across Home Assistant restarts.
 1. Download the [latest release](https://github.com/devinslick/home-assistant-sonicbit/releases/latest).
 2. Copy the `custom_components/sonicbit_sync` folder into your HA `config/custom_components/` directory.
 3. Restart Home Assistant.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
