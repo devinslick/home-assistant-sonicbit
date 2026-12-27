@@ -9,8 +9,9 @@ A [Home Assistant](https://www.home-assistant.io/) custom integration that autom
 ## Features
 
 - **Automatic polling** — checks SonicBit every 60 seconds for completed torrents
-- **Streaming downloads** — files are streamed in 8 MB chunks so multi-gigabyte transfers never spike HA's RAM
-- **Atomic writes** — files land as `.tmp` and are renamed to their final name only after a size check passes, so DLNA/media scanners never index a partial file
+- **Streaming downloads** — files are streamed in 8 MB chunks through the SDK's browser-impersonated session so multi-gigabyte transfers never spike HA's RAM
+- **Atomic writes** — files land as `.tmp` and are renamed to their final name only after the exact byte count is verified, so DLNA/media scanners never index a partial file
+- **Layout preserved** — sub-folders inside a multi-file torrent are recreated locally; files deselected on the seedbox are skipped
 - **Safe deletion** — the cloud copy is only deleted after every file in a torrent transfers successfully; failed downloads are retried on the next poll
 - **Auto-delete toggle** — a switch entity lets you enable or disable seedbox cleanup without reconfiguring the integration
 - **Four entities** — a storage sensor, a status sensor, a force-sync button, and an auto-delete switch
@@ -73,14 +74,23 @@ Poll (every 60 s)
   └─ list_torrents()
        └─ filter progress == 100
             └─ for each completed torrent:
-                 get_torrent_details(hash)   ← fetch per-file download URLs
+                 POST /api/seedbox/details {"hash": <infohash>}   ← per-file byte counts + download URLs
+                 drop files deselected on the seedbox (prio = skip)
                  for each file:
-                   stream to <path>/<torrent>/<file>.tmp
-                   verify size
+                   stream via the SDK's browser-impersonated session (dlUrl redirects to the file)
+                   → <path>/<torrent>/<in-torrent path>.tmp
+                   verify exact byte count
                    rename .tmp → final name
                  if ALL files OK:
                    delete_torrent(hash, with_file=True)
+                   delete the My Drive copy
 ```
+
+Notes on the details call: the `sonicbit` SDK's `get_torrent_details()` sends `{"id": …}`, which the
+current SonicBit API answers with HTTP 400 and empty lists, so the integration issues the request
+itself with the body the web app sends (see `custom_components/sonicbit_sync/torrent_files.py`).
+A rejected details request is reported as `Error` with the torrent hash in the log rather than
+being treated as "no files".
 
 ## Storage Path Notes
 
@@ -93,6 +103,8 @@ If you run HA in **Docker** or **supervised**, ensure the path you configure is 
 | Symptom | Fix |
 |---|---|
 | Status sensor stuck on `Error` | Check **Settings → System → Logs** for `sonicbit_sync` entries |
+| Log shows `Could not list files for torrent … (hash=…)` | The details request was rejected; the message carries the HTTP status and the hash. Nothing is deleted upstream. |
+| Log shows `file(s) deselected on the seedbox (priority skip)` | Informational: those files were unchecked in SonicBit and are not synced. |
 | Files not appearing | Confirm the storage path exists and is writable: `ls -la /media/sonicbit` |
 | Credentials rejected | Re-authenticate via the integration's **Configure** button in Devices & Services |
 | Partial `.tmp` files | A previous download was interrupted; they will be cleaned up on the next successful run |

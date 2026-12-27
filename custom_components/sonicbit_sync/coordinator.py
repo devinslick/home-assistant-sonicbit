@@ -5,14 +5,13 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-import time
-
-import httpx
-
+from curl_cffi.requests.exceptions import RequestException as CurlRequestException
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
@@ -31,11 +30,11 @@ from .const import (
     STATUS_ERROR,
     STATUS_IDLE,
 )
+from .torrent_files import TorrentFileSpec, fetch_torrent_files
 
 _LOGGER = logging.getLogger(__name__)
 
 _STORE_VERSION = 1
-
 # How many consecutive poll failures must occur before STATUS_ERROR is set.
 # A single transient network blip won't flip the sensor to error state.
 _API_ERROR_THRESHOLD = 3
@@ -43,7 +42,12 @@ _API_ERROR_THRESHOLD = 3
 # Retry settings for streaming file downloads.
 _DOWNLOAD_MAX_RETRIES = 3
 # Exceptions considered transient for download retries (transport-level only).
-_DOWNLOAD_RETRY_EXC = (httpx.TransportError,)
+# Downloads go through the SDK's curl_cffi session (see _stream_download), so the
+# transport error family is curl_cffi's, not httpx's.
+_DOWNLOAD_RETRY_EXC = (CurlRequestException,)
+# (connect, read) timeouts for a download: the read value is curl's low-speed
+# abort – no bytes at all for that many seconds – not a total transfer limit.
+_DOWNLOAD_TIMEOUT = (10.0, 120.0)
 
 
 class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -51,7 +55,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     Architecture notes
     ------------------
-    * The sonicbit SDK is fully synchronous (httpx, no async client).  Every
+    * The sonicbit SDK is fully synchronous (curl_cffi, no async client).  Every
       SDK call is therefore dispatched to HA's thread-pool executor via
       ``hass.async_add_executor_job`` so the event-loop is never blocked.
     * Long-running file downloads run as background tasks so the 60-second
@@ -60,6 +64,9 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
       twice while a transfer is already in progress.
     * ``_completed_names`` persists across restarts so successfully-downloaded
       folders are never deleted during stale-folder cleanup.
+    * File listings come from ``torrent_files`` rather than the SDK's
+      ``get_torrent_details``: the SDK sends the wrong request key and gets an
+      empty list back (see that module's docstring).
     """
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -307,14 +314,37 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         all_ok = True
         try:
-            details = await self.hass.async_add_executor_job(
-                self._get_torrent_details, torrent_hash
-            )
-            if not details.files:
+            try:
+                files = await self.hass.async_add_executor_job(
+                    self._fetch_torrent_files, torrent_hash
+                )
+            except Exception as err:
+                # A rejected details request is an error, not "nothing to download":
+                # surfacing it is what makes a wrong request visible instead of a
+                # silent "has no files" loop (see torrent_files.py).
+                _LOGGER.error(
+                    "Could not list files for torrent '%s' (hash=%s): %s – cloud copy retained",
+                    torrent_name,
+                    torrent_hash,
+                    err,
+                )
+                all_ok = False
+                return
+
+            wanted = [f for f in files if not f.skipped]
+            skipped = len(files) - len(wanted)
+            if skipped:
+                _LOGGER.info(
+                    "Torrent '%s': %d file(s) deselected on the seedbox (priority skip); "
+                    "not syncing them",
+                    torrent_name,
+                    skipped,
+                )
+            if not wanted:
                 _LOGGER.warning("Torrent %s has no files; skipping", torrent_name)
                 return
 
-            for torrent_file in details.files:
+            for torrent_file in wanted:
                 try:
                     await self._download_file(torrent_name, torrent_file)
                 except Exception as err:
@@ -402,20 +432,21 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # File download engine
     # ------------------------------------------------------------------
 
-    async def _download_file(self, torrent_name: str, torrent_file) -> None:
+    async def _download_file(self, torrent_name: str, torrent_file: TorrentFileSpec) -> None:
         """Stream a single cloud file to local storage with atomic rename.
 
-        Files are written to ``<storage_path>/<torrent_name>/<filename>.tmp``
+        Files are written to ``<storage_path>/<torrent_name>/<in-torrent path>.tmp``
         and renamed to their final name only after the size is verified.
         This prevents DLNA / media scanners from indexing partial files.
+        Sub-folders inside a multi-file torrent are preserved.
         """
+        relative = torrent_file.local_path  # raises TorrentFilesError on unsafe paths
         dest_dir = Path(self._storage_path) / torrent_name
+        final_path = dest_dir / relative
+        tmp_path = final_path.with_name(final_path.name + ".tmp")
         await self.hass.async_add_executor_job(
-            lambda: dest_dir.mkdir(parents=True, exist_ok=True)
+            lambda: final_path.parent.mkdir(parents=True, exist_ok=True)
         )
-
-        final_path = dest_dir / torrent_file.name
-        tmp_path = dest_dir / (torrent_file.name + ".tmp")
 
         # Skip if already fully present (e.g. after a previous partial run)
         if final_path.exists() and final_path.stat().st_size == torrent_file.size:
@@ -426,11 +457,14 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "Downloading '%s' (%s bytes) → %s",
             torrent_file.name,
             f"{torrent_file.size:,}",
-            dest_dir,
+            final_path.parent,
         )
 
+        # The SDK session carries the browser TLS fingerprint SonicBit requires and
+        # the session cookie; dlUrl answers with a redirect to the file.
         await self.hass.async_add_executor_job(
             self._stream_download,
+            self._get_client().session,
             torrent_file.download_url,
             tmp_path,
             final_path,
@@ -439,6 +473,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @staticmethod
     def _stream_download(
+        session: Any,
         url: str,
         tmp_path: Path,
         final_path: Path,
@@ -446,9 +481,10 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Blocking chunked download with post-transfer size verification.
 
-        Uses httpx (already a sonicbit dependency) with streaming enabled so
-        that multi-gigabyte files are written chunk-by-chunk and never held
-        in RAM all at once.
+        Streams through the SDK's curl_cffi session: it carries the browser TLS
+        fingerprint SonicBit's front end requires and the ``sb_jwt`` cookie, and
+        ``dlUrl`` answers with a redirect that must be followed.  Chunks are written
+        as they arrive so multi-gigabyte files never sit in RAM all at once.
 
         Transport-level errors (connection drops, timeouts) are retried up to
         _DOWNLOAD_MAX_RETRIES times with exponential backoff (2 s, 4 s, 8 s).
@@ -458,11 +494,20 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         for attempt in range(1, _DOWNLOAD_MAX_RETRIES + 1):
             try:
-                with httpx.stream("GET", url, timeout=httpx.Timeout(10.0, read=None)) as resp:
-                    resp.raise_for_status()
+                response = session.get(
+                    url, stream=True, timeout=_DOWNLOAD_TIMEOUT, allow_redirects=True
+                )
+                try:
+                    if response.status_code >= 400:
+                        raise ValueError(
+                            f"HTTP {response.status_code} from {urlsplit(url).netloc} "
+                            f"downloading '{tmp_path.name}'"
+                        )
                     with open(tmp_path, "wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=CHUNK_SIZE):
+                        for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
                             fh.write(chunk)
+                finally:
+                    response.close()
 
                 actual_size = os.path.getsize(tmp_path)
                 if actual_size != expected_size:
@@ -543,8 +588,9 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._get_client().add_torrent_file(file_path, path=path)
         _LOGGER.info("Added torrent file to SonicBit: %s", file_path)
 
-    def _get_torrent_details(self, torrent_hash: str):
-        return self._get_client().get_torrent_details(torrent_hash)
+    def _fetch_torrent_files(self, torrent_hash: str) -> list[TorrentFileSpec]:
+        """List a torrent's files with the request body the API actually accepts."""
+        return fetch_torrent_files(self._get_client(), torrent_hash)
 
     def _delete_torrent(self, torrent_hash: str) -> None:
         # with_file=True removes the queue entry AND the seedbox download files.

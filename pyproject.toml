@@ -1,0 +1,23 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+addopts = "-p no:cacheprovider"
+filterwarnings = [
+  "ignore::DeprecationWarning:pytest_homeassistant_custom_component.*",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+extend-exclude = ["tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "PL", "C4", "PIE", "T20"]
+ignore = [
+  "PLR0913", "PLR0912", "PLR0915", "PLR2004", "PLW2901",
+  "UP041",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"custom_components/sonicbit_sync/__init__.py" = ["T20"]
