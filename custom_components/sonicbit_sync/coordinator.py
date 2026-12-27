@@ -7,6 +7,7 @@ import os
 import shutil
 import time
 from datetime import timedelta
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +129,18 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._client is None:
             from sonicbit import SonicBit  # noqa: PLC0415
+
+            # The sync engine needs the 0.5.x client (grouped resources, fixed
+            # details request). PyPI 0.4.0 satisfies the name but not the code, so
+            # fail with instructions instead of an AttributeError deep in a poll.
+            if find_spec("sonicbit.resources.downloads") is None:
+                from importlib.metadata import version  # noqa: PLC0415
+
+                raise RuntimeError(
+                    f"sonicbit {version('sonicbit')} is installed but this integration needs "
+                    "the 0.5.1+ds.1 fork build; restart Home Assistant so it installs the "
+                    "pinned requirement, or remove and re-add the integration"
+                )
 
             # sonicbit >= 0.4.0 manages auth itself via the sb_jwt session
             # cookie (re-login on 401); no token handler is used anymore.

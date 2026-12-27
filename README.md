@@ -21,7 +21,7 @@ A [Home Assistant](https://www.home-assistant.io/) custom integration that autom
 | Entity | Type | Default | Description |
 |---|---|---|---|
 | `sensor.sonicbit_storage` | Sensor | — | Cloud storage used (%) |
-| `sensor.sonicbit_status` | Sensor | — | `Idle`, `Downloading`, or `Error` |
+| `sensor.sonicbit_status` | Sensor | — | `Idle`, `Downloading`, or `Error`; attribute `last_error` carries the newest per-torrent failure |
 | `button.sonicbit_force_sync` | Button | — | Trigger an immediate sync |
 | `switch.sonicbit_auto_delete` | Switch | On | Delete the seedbox copy after a successful download |
 
@@ -71,26 +71,24 @@ HA will verify your credentials before saving the entry. Once set up, the integr
 
 ```
 Poll (every 60 s)
-  └─ list_torrents()
+  └─ torrents.list()                     ← sonicbit SDK (fork build 0.5.1+ds.1)
        └─ filter progress == 100
             └─ for each completed torrent:
-                 POST /api/seedbox/details {"hash": <infohash>}   ← per-file byte counts + download URLs
+                 torrents.details(hash)  ← per-file byte counts, in-torrent paths, download URLs
                  drop files deselected on the seedbox (prio = skip)
                  for each file:
-                   stream via the SDK's browser-impersonated session (dlUrl redirects to the file)
+                   stream via downloads.stream() (dlUrl redirects to the file)
                    → <path>/<torrent>/<in-torrent path>.tmp
                    verify exact byte count
                    rename .tmp → final name
                  if ALL files OK:
-                   delete_torrent(hash, with_file=True)
+                   torrents.delete(hash, with_file=True)
                    delete the My Drive copy
 ```
 
-Notes on the details call: the `sonicbit` SDK's `get_torrent_details()` sends `{"id": …}`, which the
-current SonicBit API answers with HTTP 400 and empty lists, so the integration issues the request
-itself with the body the web app sends (see `custom_components/sonicbit_sync/torrent_files.py`).
-A rejected details request is reported as `Error` with the torrent hash in the log rather than
-being treated as "no files".
+The SDK is pinned to a build of [devinslick/sonicbit-python-sdk](https://github.com/devinslick/sonicbit-python-sdk/releases): PyPI `sonicbit` 0.4.0 and 0.5.0 ask `/api/seedbox/details` for `{"id": …}`, which the API answers with HTTP 400 and empty lists, so every completed torrent looked empty. The fork sends `{"hash": …}` (what the web app sends), maps the real file entries, and streams downloads through its browser-impersonating session. A rejected details request surfaces as `Error` with the torrent hash in the log rather than being treated as "no files". Once upstream ships the fix on PyPI the pin moves back to a plain version.
+
+Because the requirement is a direct wheel URL, Home Assistant re-installs it on every start; a restart after upgrading to 1.2.0 is enough. If an instance still has 0.4.0 loaded, the integration fails setup with a message saying so instead of erroring inside a poll.
 
 ## Storage Path Notes
 
@@ -102,7 +100,8 @@ If you run HA in **Docker** or **supervised**, ensure the path you configure is 
 
 | Symptom | Fix |
 |---|---|
-| Status sensor stuck on `Error` | Check **Settings → System → Logs** for `sonicbit_sync` entries |
+| Status sensor stuck on `Error` | Read its `last_error` attribute (or **Settings → System → Logs** for `sonicbit_sync` entries) |
+| Setup fails with "needs the 0.5.1+ds.1 fork build" | An old PyPI `sonicbit` is still loaded; restart Home Assistant so it installs the pinned wheel, or remove and re-add the integration |
 | Log shows `Could not list files for torrent … (hash=…)` | The details request was rejected; the message carries the HTTP status and the hash. Nothing is deleted upstream. |
 | Log shows `file(s) deselected on the seedbox (priority skip)` | Informational: those files were unchecked in SonicBit and are not synced. |
 | A failure line appears once and then goes quiet | By design: a torrent that keeps failing is retried every poll, but its WARNING/ERROR is logged once and repeated at DEBUG until it processes cleanly. Set the `custom_components.sonicbit_sync` logger to `debug` to see every retry. |
