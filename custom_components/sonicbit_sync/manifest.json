@@ -9,6 +9,6 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/devinslick/home-assistant-sonicbit/issues",
-  "requirements": ["sonicbit @ https://github.com/devinslick/sonicbit-python-sdk/releases/download/v0.5.1%2Bds.1/sonicbit-0.5.1%2Bds.1-py3-none-any.whl"],
+  "requirements": ["sonicbit@https://github.com/devinslick/sonicbit-python-sdk/releases/download/v0.5.1%2Bds.1/sonicbit-0.5.1%2Bds.1-py3-none-any.whl"],
   "version": "1.2.0"
 }
