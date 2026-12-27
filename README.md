@@ -105,6 +105,7 @@ If you run HA in **Docker** or **supervised**, ensure the path you configure is 
 | Status sensor stuck on `Error` | Check **Settings → System → Logs** for `sonicbit_sync` entries |
 | Log shows `Could not list files for torrent … (hash=…)` | The details request was rejected; the message carries the HTTP status and the hash. Nothing is deleted upstream. |
 | Log shows `file(s) deselected on the seedbox (priority skip)` | Informational: those files were unchecked in SonicBit and are not synced. |
+| A failure line appears once and then goes quiet | By design: a torrent that keeps failing is retried every poll, but its WARNING/ERROR is logged once and repeated at DEBUG until it processes cleanly. Set the `custom_components.sonicbit_sync` logger to `debug` to see every retry. |
 | Files not appearing | Confirm the storage path exists and is writable: `ls -la /media/sonicbit` |
 | Credentials rejected | Re-authenticate via the integration's **Configure** button in Devices & Services |
 | Partial `.tmp` files | A previous download was interrupted; they will be cleaned up on the next successful run |

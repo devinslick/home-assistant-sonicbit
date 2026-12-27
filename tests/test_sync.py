@@ -139,3 +139,63 @@ def test_coordinator_has_no_httpx_download_dependency():
     source = inspect.getsource(SonicBitCoordinator)
     assert "httpx.stream" not in source
     assert "httpx.Client" not in source
+
+
+def _one_torrent_payload(index: int) -> dict:
+    return {
+        "ok": True,
+        "seedboxUp": True,
+        "notices": [],
+        "stats": {},
+        "torrents": [payloads.SEEDBOX_LIST["torrents"][index]],
+    }
+
+
+async def test_persistent_download_failure_is_logged_once_then_debug(setup_entry, library, caplog):
+    """A torrent that keeps failing is retried every poll; the ERROR must not repeat every time."""
+    caplog.set_level(logging.DEBUG)
+    bodies = {k: v for k, v in payloads.DOWNLOAD_BODIES.items() if not k.endswith("/part1")}
+    fake = make_fake(torrents_payload=_one_torrent_payload(0), bodies=bodies)
+    coordinator, _entry = await setup_entry(fake)
+
+    assert sum("Failed to download" in r.message for r in caplog.records if r.levelno >= logging.ERROR) == 1
+
+    await coordinator.async_force_sync()
+    await coordinator.hass.async_block_till_done()
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR and "Failed to download" in r.message]
+    debugs = [r for r in caplog.records if r.levelno == logging.DEBUG and "Failed to download" in r.message]
+    assert len(errors) == 1
+    assert len(debugs) >= 1
+    assert len([u for u, _ in fake.session.gets if u.endswith("/part1")]) == 2  # the retry still happened
+
+    # Once the file is available the download succeeds, the torrent completes and the
+    # key is cleared so any later failure would be loud again.
+    fake.session.bodies["https://dl59.sonicb.it/file/dl2/part1"] = payloads.DOWNLOAD_BODIES["https://dl59.sonicb.it/file/dl2/part1"]
+    await coordinator.async_force_sync()
+    await coordinator.hass.async_block_till_done()
+    assert (library / MULTI_DIR / "data" / "part1.bin").stat().st_size == 40000
+    assert fake.deleted == [(MULTI_HASH, True)]
+    assert not any(k.startswith(MULTI_HASH) for k in coordinator._logged)
+
+
+async def test_no_files_warning_is_logged_once(setup_entry, library, caplog):
+    caplog.set_level(logging.DEBUG)
+    empty = {"ok": True, "files": [], "trackers": []}
+    fake = make_fake(details_by_hash={MULTI_HASH: empty}, torrents_payload=_one_torrent_payload(0))
+    coordinator, _entry = await setup_entry(fake)
+    await coordinator.async_force_sync()
+    await coordinator.hass.async_block_till_done()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "has no files" in r.message]
+    assert len(warnings) == 1
+    assert any(r.levelno == logging.DEBUG and "has no files" in r.message for r in caplog.records)
+    assert fake.session.gets == []
+    assert fake.deleted == []
+
+
+async def test_drive_listing_names_are_logged_for_live_diagnosis(setup_entry, library, caplog):
+    """After a transfer the My Drive listing (names only) is at DEBUG so a live run shows where folders live."""
+    caplog.set_level(logging.DEBUG)
+    fake = make_fake(torrents_payload=_one_torrent_payload(1))
+    await setup_entry(fake)
+    assert any("My Drive root entries" in r.message for r in caplog.records if r.levelno == logging.DEBUG)

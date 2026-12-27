@@ -85,6 +85,11 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._client = None  # Lazy-initialised in executor thread
         self._downloading: set[str] = set()
         self._consecutive_api_errors: int = 0
+        # Log keys already emitted at WARNING/ERROR for a condition that persists
+        # across polls; later polls repeat them at DEBUG until the state changes
+        # (see _log_once). Keys are "<hash>:<topic>" so a torrent's keys can be
+        # cleared as a group once it processes cleanly.
+        self._logged: set[str] = set()
 
         # Public state read by sensor/switch entities
         self.status: str = STATUS_IDLE
@@ -313,6 +318,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.info("Starting transfer for torrent: %s", torrent_name)
 
         all_ok = True
+        topic_prefix = f"{torrent_hash}:"
         try:
             try:
                 files = await self.hass.async_add_executor_job(
@@ -322,7 +328,9 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # A rejected details request is an error, not "nothing to download":
                 # surfacing it is what makes a wrong request visible instead of a
                 # silent "has no files" loop (see torrent_files.py).
-                _LOGGER.error(
+                self._log_once(
+                    f"{topic_prefix}details",
+                    logging.ERROR,
                     "Could not list files for torrent '%s' (hash=%s): %s – cloud copy retained",
                     torrent_name,
                     torrent_hash,
@@ -341,14 +349,22 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     skipped,
                 )
             if not wanted:
-                _LOGGER.warning("Torrent %s has no files; skipping", torrent_name)
+                self._log_once(
+                    f"{topic_prefix}nofiles",
+                    logging.WARNING,
+                    "Torrent %s has no files; skipping",
+                    torrent_name,
+                )
                 return
 
             for torrent_file in wanted:
                 try:
                     await self._download_file(torrent_name, torrent_file)
+                    self._logged.discard(f"{topic_prefix}dl:{torrent_file.name}")
                 except Exception as err:
-                    _LOGGER.error(
+                    self._log_once(
+                        f"{topic_prefix}dl:{torrent_file.name}",
+                        logging.ERROR,
                         "Failed to download '%s' from torrent '%s': %s",
                         torrent_file.name,
                         torrent_name,
@@ -371,7 +387,9 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self._delete_torrent, torrent_hash
                         )
                     except Exception as del_err:
-                        _LOGGER.error(
+                        self._log_once(
+                            f"{topic_prefix}delete",
+                            logging.ERROR,
                             "Failed to remove torrent queue entry for '%s' (hash=%s): %s"
                             " – will retry next poll",
                             torrent_name,
@@ -413,8 +431,12 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if self._completed_names is not None:
                     self._completed_names.add(torrent_name)
                     await self._save_store()
+                # The torrent processed cleanly: a future failure must be loud again.
+                self._logged = {k for k in self._logged if not k.startswith(topic_prefix)}
             else:
-                _LOGGER.warning(
+                self._log_once(
+                    f"{topic_prefix}partial",
+                    logging.WARNING,
                     "One or more files failed for '%s'; cloud copy retained",
                     torrent_name,
                 )
@@ -629,6 +651,15 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
 
+        # Names only (never URLs/inodes): lets a live run show where torrent folders
+        # actually live, since the root listing is known to show only category folders
+        # on an empty account.
+        _LOGGER.debug(
+            "My Drive %s entries: %s",
+            path_label,
+            [item.name for item in file_list.items],
+        )
+
         for item in file_list.items:
             if item.name == torrent_name:
                 try:
@@ -666,6 +697,20 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _log_once(self, key: str, level: int, msg: str, *args: Any) -> None:
+        """Log at ``level`` the first time ``key`` is seen, at DEBUG on later polls.
+
+        A torrent that keeps failing is retried every poll by design; without this
+        the same WARNING/ERROR line repeats once a minute and buries everything
+        else in the log. Keys for a torrent are cleared when it next processes
+        cleanly, so a later regression is loud again.
+        """
+        if key in self._logged:
+            _LOGGER.debug(msg, *args)
+            return
+        self._logged.add(key)
+        _LOGGER.log(level, msg, *args)
 
     def _notify_listeners(self) -> None:
         """Push the current status to all registered HA listeners."""
