@@ -199,3 +199,24 @@ async def test_drive_listing_names_are_logged_for_live_diagnosis(setup_entry, li
     fake = make_fake(torrents_payload=_one_torrent_payload(1))
     await setup_entry(fake)
     assert any("My Drive root entries" in r.message for r in caplog.records if r.levelno == logging.DEBUG)
+
+
+async def test_status_sensor_exposes_last_error_and_clears_it(setup_entry, library, hass):
+    """Dylan's next test should be readable from the UI: the status sensor says why."""
+    url = "https://dl59.sonicb.it/file/dl2/part1"
+    bodies = {k: v for k, v in payloads.DOWNLOAD_BODIES.items() if k != url}
+    fake = make_fake(torrents_payload=_one_torrent_payload(0), bodies=bodies)
+    coordinator, _entry = await setup_entry(fake)
+
+    state = hass.states.get("sensor.sonicbit_status")
+    assert state.state == STATUS_ERROR
+    assert "HTTP 404" in state.attributes["last_error"]
+    assert "part1.bin" in state.attributes["last_error"]
+
+    fake.session.bodies[url] = payloads.DOWNLOAD_BODIES[url]
+    await coordinator.async_force_sync()
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.sonicbit_status")
+    assert state.state == STATUS_IDLE
+    assert state.attributes["last_error"] == ""

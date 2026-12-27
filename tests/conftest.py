@@ -8,7 +8,6 @@ body lacks ``hash`` gets HTTP 400 with empty lists.
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from urllib.parse import urlsplit
@@ -18,7 +17,6 @@ import pytest_homeassistant_custom_component.common  # noqa: F401 - registers pl
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from sonicbit import SonicBit
-from sonicbit.base import SonicBitBase
 
 from custom_components.sonicbit_sync.const import (
     CONF_EMAIL,
@@ -75,9 +73,10 @@ class FakeDownloadResponse:
         self.headers = {"content-type": "application/octet-stream", "content-length": str(len(body))}
         self.closed = False
 
-    def iter_content(self, chunk_size: int):
-        for i in range(0, len(self._body), chunk_size):
-            yield self._body[i : i + chunk_size]
+    def iter_content(self, chunk_size: int | None = None):
+        step = chunk_size or 8192
+        for i in range(0, len(self._body), step):
+            yield self._body[i : i + step]
 
     def close(self) -> None:
         self.closed = True
@@ -103,7 +102,13 @@ class FakeDownloadSession:
 
 
 class FakeSonicBit(SonicBit):
-    """Real SDK class with the network replaced by canned wire payloads."""
+    """Real SDK class with the network replaced by canned wire payloads.
+
+    ``SonicBit.__init__`` would log in through ``Auth.login_session``; the fake overrides
+    that and routes every API call through ``_request`` to canned payloads, so no socket
+    is ever opened. The resources the SDK builds (torrents, files, downloads, storage)
+    are the real ones and reach the fake through the same call paths production uses.
+    """
 
     def __init__(
         self,
@@ -112,12 +117,7 @@ class FakeSonicBit(SonicBit):
         details_by_hash: dict[str, dict] | None = None,
         bodies: dict[str, bytes] | None = None,
     ) -> None:
-        SonicBitBase.__init__(self)  # no login
-        self.session = FakeDownloadSession(bodies if bodies is not None else payloads.DOWNLOAD_BODIES)
-        self._refresh_lock = threading.Lock()
-        self._email = "user@example.com"
-        self._password = "not-a-real-password"
-        self._session_gen = 1
+        # Routing state must exist before super().__init__() logs in through _request.
         self.requests: list[tuple[str, str, dict]] = []
         self.deleted: list[tuple[str, bool]] = []
         # Deep copies: the fake mutates the list on delete and tests share the payload module.
@@ -125,11 +125,23 @@ class FakeSonicBit(SonicBit):
             deepcopy(torrents_payload) if torrents_payload is not None else deepcopy(payloads.SEEDBOX_LIST)
         )
         self._details_by_hash = {k.upper(): deepcopy(v) for k, v in (details_by_hash or {}).items()}
+        self._bodies = dict(bodies) if bodies is not None else payloads.DOWNLOAD_BODIES
+
+        super().__init__("user@example.com", "not-a-real-password")
+        # Downloads go through client.session; hand the real Downloads resource a fake one.
+        self.session = FakeDownloadSession(self._bodies)
+
+    def login_session(self):  # noqa: ANN201 - mirrors the SDK signature
+        """No network: the fake is logged in from birth (Auth.__init__ calls this)."""
+        self._session_gen += 1
+        return None
 
     def _request(self, method, url, **kwargs):  # noqa: ANN001 - mirrors the SDK signature
         path = urlsplit(url).path
         body = kwargs.get("json") or {}
         self.requests.append((method, path, body))
+        if path == "/api/auth/login":
+            return FakeResponse(200, {"ok": True, "require2fa": False})
         if path == "/api/storage/details":
             return FakeResponse(200, payloads.STORAGE_DETAILS)
         if path == "/api/seedbox/list":
@@ -137,7 +149,7 @@ class FakeSonicBit(SonicBit):
         if path == "/api/seedbox/details":
             infohash = body.get("hash")
             if not infohash:
-                # Exact server behaviour for the SDK's {"id": ...} body.
+                # Exact server behaviour for the body PyPI sonicbit 0.4.0/0.5.0 send.
                 return FakeResponse(400, payloads.DETAILS_BAD_REQUEST)
             payload = self._details_by_hash.get(infohash.upper())
             if payload is None:
@@ -153,6 +165,8 @@ class FakeSonicBit(SonicBit):
             return FakeResponse(200, {"ok": True})
         if path == "/api/drive/list":
             return FakeResponse(200, {"success": True, "errorId": None, "result": []})
+        if path in ("/api/seedbox/add", "/api/seedbox/upload"):
+            return FakeResponse(200, {"ok": True})
         return FakeResponse(404, {"ok": False, "msg": f"unrouted {path}"})
 
     def details_requests(self) -> list[dict]:
