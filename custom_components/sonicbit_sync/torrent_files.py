@@ -1,17 +1,12 @@
-"""Per-torrent file listing from ``POST /api/seedbox/details``.
+"""Per-torrent file listing on top of the ``sonicbit`` SDK.
 
-Why this module exists
-----------------------
-The sonicbit SDK (0.4.0 and 0.5.0) sends ``{"id": <infohash>}`` to this endpoint. The 2026
-my.sonicbit.net platform only accepts ``{"hash": <infohash>}`` – what its own web app sends –
-and answers the other spelling with HTTP 400 ``{"ok": false, "files": [], "trackers": []}``.
-The SDK checks neither the status code nor the ``ok`` flag, so a completed torrent comes back
-as "no files". The SDK model also cannot express what the sync engine needs (exact byte
-count, in-torrent path, deselected files), so the wire entries are mapped here.
+The SDK's ``torrents.details(hash)`` sends the request body the API accepts (``{"hash": …}``)
+and maps the wire entries to ``TorrentFile``. That is the contract the sync engine builds on.
+sonicbit 0.4.0 (and upstream 0.5.0) sent ``{"id": …}``, got HTTP 400 with empty lists back and
+crashed on the real entry shape, which is why this integration pins a fork build >= 0.5.1+ds.1
+(the 2026-12-27 root cause; see the repository history).
 
-Wire shape (captured 2026-12-27)
--------------------------------
-::
+Wire shape, for reference (captured 2026-12-27)::
 
     {"ok": true,
      "files": [{"name": "part1.bin",            # basename
@@ -33,16 +28,15 @@ reaches the download path.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-PRIORITY_SKIP = "skip"
+from sonicbit.errors import SonicBitError
 
 
 class TorrentFilesError(Exception):
-    """The details endpoint did not return a usable file list."""
+    """The torrent's files could not be listed, or an entry is unusable."""
 
 
 @dataclass(frozen=True)
@@ -75,93 +69,36 @@ def safe_relative_path(name: str) -> Path:
     return Path(*candidate.parts)
 
 
-def _entry_name(entry: dict[str, Any]) -> str:
-    """Prefer the in-torrent path (keeps sub-folders); fall back to the bare name."""
-    path = str(entry.get("path") or "").strip()
-    name = str(entry.get("name") or "").strip()
-    return path or name
-
-
-def _entry_size(entry: dict[str, Any]) -> int:
-    """Exact byte count from ``bytes``; ``size`` is a human string ("39.06 KB")."""
-    raw = entry.get("bytes")
-    if isinstance(raw, bool):
-        raw = None
-    if isinstance(raw, (int, float)):
-        return int(raw)
-    size = entry.get("size")
-    if isinstance(size, (int, float)) and not isinstance(size, bool):
-        return int(size)
-    raise TorrentFilesError(f"File entry without a byte count: {entry.get('name')!r} size={size!r}")
-
-
-def _entry_url(entry: dict[str, Any]) -> str:
-    for key in ("dlUrl", "dlurl", "dl_url", "downloadUrl", "url"):
-        value = entry.get(key)
-        if isinstance(value, str) and value:
-            return value
-    drive_path = entry.get("drivePath") or entry.get("drive_path")
-    if isinstance(drive_path, str) and drive_path:
-        # Legacy pattern used by the web app's file manager. The details endpoint always
-        # provides dlUrl today, so this is only a fallback for a future payload change.
-        return "https://files.sonicbit.net/dl/" + drive_path.lstrip("/")
-    raise TorrentFilesError(f"File entry without a download URL: {entry.get('name')!r}")
-
-
-def parse_torrent_files(response: Any) -> list[TorrentFileSpec]:
-    """Map a details response to specs. Raises :class:`TorrentFilesError` on any failure.
-
-    A 4xx/5xx status or ``ok: false`` is an error, never an empty list: an empty list is
-    indistinguishable from a torrent that has nothing to download, which is exactly how the
-    SDK's ``{"id": ...}`` bug stayed invisible.
-    """
-    status = int(getattr(response, "status_code", 200) or 200)
-    text = getattr(response, "text", "")
-    try:
-        data = response.json()
-    except (ValueError, TypeError) as err:
-        snippet = str(text)[:120]
-        raise TorrentFilesError(
-            f"Details response is not JSON (HTTP {status}): {snippet!r}"
-        ) from err
-    if not isinstance(data, dict):
-        raise TorrentFilesError(f"Unexpected details payload type {type(data).__name__}")
-    if msg := data.get("msg"):
-        raise TorrentFilesError(f"Details request rejected (HTTP {status}): {msg}")
-    if status >= 400:
-        raise TorrentFilesError(f"Details request failed with HTTP {status}")
-    if data.get("ok") is False:
-        raise TorrentFilesError("Details request returned ok=false")
-    if "files" not in data:
-        raise TorrentFilesError(f"Details response has no 'files' key: {json.dumps(data)[:200]}")
-
+def from_sdk(details: Any) -> list[TorrentFileSpec]:
+    """Map the SDK's ``TorrentDetails`` to specs, refusing anything unusable."""
     specs: list[TorrentFileSpec] = []
-    for position, entry in enumerate(data.get("files") or []):
-        if not isinstance(entry, dict):
-            raise TorrentFilesError(f"Unexpected file entry type {type(entry).__name__}")
-        name = _entry_name(entry)
+    for position, entry in enumerate(details.files or []):
+        name = (entry.path or entry.name or "").strip()
         if not name:
             raise TorrentFilesError(f"File entry without a name at position {position}")
+        if not entry.download_url:
+            raise TorrentFilesError(f"File entry without a download URL: {name!r}")
         specs.append(
             TorrentFileSpec(
                 name=name,
-                size=_entry_size(entry),
-                download_url=_entry_url(entry),
-                skipped=str(entry.get("prio") or "").lower() == PRIORITY_SKIP,
-                index=entry["index"] if isinstance(entry.get("index"), int) else position,
+                size=int(entry.size),
+                download_url=entry.download_url,
+                skipped=bool(entry.is_skipped),
+                index=entry.index if isinstance(entry.index, int) else position,
             )
         )
     return specs
 
 
 def fetch_torrent_files(client: Any, torrent_hash: str) -> list[TorrentFileSpec]:
-    """Blocking call through the SDK client's authenticated session. Run in the executor.
+    """Blocking: list a torrent's files through the SDK client. Run in the executor.
 
-    Uses the SDK's request helper (retry + 401 re-login) but the body the web app sends.
+    The SDK raises ``SonicBitError`` for a rejected request (HTTP 4xx or ``ok: false``);
+    that is surfaced as :class:`TorrentFilesError` so the coordinator reports an error
+    instead of treating the torrent as empty.
     """
-    response = client._request(  # noqa: SLF001 - the SDK's public method sends the wrong key
-        method="POST",
-        url=client.url("/seedbox/details"),
-        json={"hash": torrent_hash},
-    )
-    return parse_torrent_files(response)
+    try:
+        details = client.torrents.details(torrent_hash)
+    except SonicBitError as err:
+        raise TorrentFilesError(str(err)) from err
+    return from_sdk(details)

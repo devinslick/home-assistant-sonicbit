@@ -1,0 +1,32 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Install test dependencies
+        # The SDK requirement is read from the manifest so CI tests against exactly
+        # the build Home Assistant will install (a fork wheel URL until upstream
+        # publishes the fix on PyPI).
+        run: |
+          uv venv --python 3.13 .venv
+          REQ=$(python3 -c "import json; print(json.load(open('custom_components/sonicbit_sync/manifest.json'))['requirements'][0])")
+          echo "requirement: $REQ"
+          uv pip install --python .venv pytest-homeassistant-custom-component pytest ruff "$REQ"
+
+      - name: Lint
+        run: uv run --python .venv ruff check custom_components/
+
+      - name: Test
+        run: uv run --python .venv pytest -q
