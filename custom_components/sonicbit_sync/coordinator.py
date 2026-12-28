@@ -7,15 +7,16 @@ import os
 import shutil
 import time
 from datetime import timedelta
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from curl_cffi.requests.exceptions import RequestException as CurlRequestException
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CHUNK_SIZE,
@@ -42,11 +43,11 @@ _API_ERROR_THRESHOLD = 3
 # Retry settings for streaming file downloads.
 _DOWNLOAD_MAX_RETRIES = 3
 # Exceptions considered transient for download retries (transport-level only).
-# Downloads go through the SDK's curl_cffi session (see _stream_download), so the
-# transport error family is curl_cffi's, not httpx's.
+# Downloads go through the SDK's downloads.stream() (curl_cffi under the hood), so
+# the transport error family is curl_cffi's, not httpx's.
 _DOWNLOAD_RETRY_EXC = (CurlRequestException,)
-# (connect, read) timeouts for a download: the read value is curl's low-speed
-# abort – no bytes at all for that many seconds – not a total transfer limit.
+# (connect, read) timeouts handed to downloads.stream(): the read value is curl's
+# low-speed abort – no bytes at all for that many seconds – not a total transfer limit.
 _DOWNLOAD_TIMEOUT = (10.0, 120.0)
 
 
@@ -64,9 +65,12 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
       twice while a transfer is already in progress.
     * ``_completed_names`` persists across restarts so successfully-downloaded
       folders are never deleted during stale-folder cleanup.
-    * File listings come from ``torrent_files`` rather than the SDK's
-      ``get_torrent_details``: the SDK sends the wrong request key and gets an
-      empty list back (see that module's docstring).
+    * File listings come from the SDK's ``torrents.details()`` through
+      ``torrent_files``. The manifest pins a fork build >= 0.5.1+ds.1: PyPI
+      0.4.0 and 0.5.0 send the wrong request key and come back empty.
+    * Downloads stream through the SDK's ``downloads.stream()`` (same browser
+      TLS fingerprint and session cookie as the API; the ``dlUrl`` redirect is
+      followed).
     """
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -95,6 +99,11 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.status: str = STATUS_IDLE
         self.storage_percent: float = 0.0
         self.auto_delete: bool = True
+        # Most recent per-torrent failure, exposed on the status sensor so a user
+        # can see why nothing transferred without opening the log. Cleared when
+        # the torrent it refers to next processes cleanly.
+        self.last_error: str = ""
+        self._last_error_hash: str | None = None
 
         # Persistent store: tracks torrent names successfully downloaded by
         # this integration so their local folders are never removed by cleanup.
@@ -120,6 +129,18 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._client is None:
             from sonicbit import SonicBit  # noqa: PLC0415
+
+            # The sync engine needs the 0.5.x client (grouped resources, fixed
+            # details request). PyPI 0.4.0 satisfies the name but not the code, so
+            # fail with instructions instead of an AttributeError deep in a poll.
+            if find_spec("sonicbit.resources.downloads") is None:
+                from importlib.metadata import version  # noqa: PLC0415
+
+                raise RuntimeError(
+                    f"sonicbit {version('sonicbit')} is installed but this integration needs "
+                    "the 0.5.1+ds.1 fork build; restart Home Assistant so it installs the "
+                    "pinned requirement, or remove and re-add the integration"
+                )
 
             # sonicbit >= 0.4.0 manages auth itself via the sb_jwt session
             # cookie (re-login on 401); no token handler is used anymore.
@@ -336,6 +357,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     torrent_hash,
                     err,
                 )
+                self._record_error(torrent_hash, f"could not list files: {err}")
                 all_ok = False
                 return
 
@@ -370,6 +392,9 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         torrent_name,
                         err,
                     )
+                    self._record_error(
+                        torrent_hash, f"download of '{torrent_file.name}' failed: {err}"
+                    )
                     all_ok = False
 
             if all_ok:
@@ -395,6 +420,9 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             torrent_name,
                             torrent_hash,
                             del_err,
+                        )
+                        self._record_error(
+                            torrent_hash, f"could not remove seedbox copy: {del_err}"
                         )
                         all_ok = False
                     else:
@@ -433,6 +461,9 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self._save_store()
                 # The torrent processed cleanly: a future failure must be loud again.
                 self._logged = {k for k in self._logged if not k.startswith(topic_prefix)}
+                if self._last_error_hash == torrent_hash:
+                    self.last_error = ""
+                    self._last_error_hash = None
             else:
                 self._log_once(
                     f"{topic_prefix}partial",
@@ -442,6 +473,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
         except Exception as err:
             _LOGGER.error("Unexpected error processing torrent '%s': %s", torrent_name, err)
+            self._record_error(torrent_hash, f"unexpected error: {err}")
             all_ok = False
         finally:
             self._downloading.discard(torrent_hash)
@@ -482,11 +514,11 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             final_path.parent,
         )
 
-        # The SDK session carries the browser TLS fingerprint SonicBit requires and
-        # the session cookie; dlUrl answers with a redirect to the file.
+        # The SDK's downloads resource carries the browser TLS fingerprint SonicBit
+        # requires and the session cookie; dlUrl answers with a redirect to the file.
         await self.hass.async_add_executor_job(
             self._stream_download,
-            self._get_client().session,
+            self._get_client().downloads,
             torrent_file.download_url,
             tmp_path,
             final_path,
@@ -495,7 +527,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @staticmethod
     def _stream_download(
-        session: Any,
+        downloads: Any,
         url: str,
         tmp_path: Path,
         final_path: Path,
@@ -503,10 +535,11 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Blocking chunked download with post-transfer size verification.
 
-        Streams through the SDK's curl_cffi session: it carries the browser TLS
-        fingerprint SonicBit's front end requires and the ``sb_jwt`` cookie, and
-        ``dlUrl`` answers with a redirect that must be followed.  Chunks are written
-        as they arrive so multi-gigabyte files never sit in RAM all at once.
+        Streams through the SDK's ``downloads.stream()``: browser TLS fingerprint
+        and ``sb_jwt`` cookie on every hop, the ``dlUrl`` redirect followed, chunks
+        written as they arrive so multi-gigabyte files never sit in RAM all at once,
+        and an HTTP error raised before any chunk so an error page never lands on
+        disk under the file's name.
 
         Transport-level errors (connection drops, timeouts) are retried up to
         _DOWNLOAD_MAX_RETRIES times with exponential backoff (2 s, 4 s, 8 s).
@@ -516,20 +549,10 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         for attempt in range(1, _DOWNLOAD_MAX_RETRIES + 1):
             try:
-                response = session.get(
-                    url, stream=True, timeout=_DOWNLOAD_TIMEOUT, allow_redirects=True
-                )
-                try:
-                    if response.status_code >= 400:
-                        raise ValueError(
-                            f"HTTP {response.status_code} from {urlsplit(url).netloc} "
-                            f"downloading '{tmp_path.name}'"
-                        )
-                    with open(tmp_path, "wb") as fh:
-                        for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
-                            fh.write(chunk)
-                finally:
-                    response.close()
+                stream = downloads.stream(url, chunk_size=CHUNK_SIZE, timeout=_DOWNLOAD_TIMEOUT)
+                with stream as chunks, open(tmp_path, "wb") as fh:
+                    for chunk in chunks:
+                        fh.write(chunk)
 
                 actual_size = os.path.getsize(tmp_path)
                 if actual_size != expected_size:
@@ -564,10 +587,10 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
 
     def _fetch_storage(self):
-        return self._get_client().get_storage_details()
+        return self._get_client().storage.details()
 
     def _list_all_torrents(self) -> list:
-        result = self._get_client().list_torrents()
+        result = self._get_client().torrents.list()
         torrents = list(result.torrents.values())
         _LOGGER.debug(
             "Polled SonicBit: %d torrent(s) total, %d completed",
@@ -595,7 +618,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._remote_folder
             else PathInfo.root()
         )
-        self._get_client().add_torrent(uri, path=path)
+        self._get_client().torrents.add(uri, path=path)
         _LOGGER.info("Added torrent URI to SonicBit: %s", uri)
 
     def _add_torrent_file(self, file_path: str) -> None:
@@ -607,7 +630,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._remote_folder
             else PathInfo.root()
         )
-        self._get_client().add_torrent_file(file_path, path=path)
+        self._get_client().torrents.upload(file_path, path=path)
         _LOGGER.info("Added torrent file to SonicBit: %s", file_path)
 
     def _fetch_torrent_files(self, torrent_hash: str) -> list[TorrentFileSpec]:
@@ -617,7 +640,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _delete_torrent(self, torrent_hash: str) -> None:
         # with_file=True removes the queue entry AND the seedbox download files.
         # My Drive is a separate storage layer cleaned up by _delete_drive_entry.
-        self._get_client().delete_torrent(torrent_hash, with_file=True)
+        self._get_client().torrents.delete(torrent_hash, with_file=True)
 
     def _delete_drive_entry(self, torrent_name: str) -> None:
         """Delete the torrent's file or folder from My Drive via the file manager API.
@@ -641,7 +664,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         try:
-            file_list = client.list_files(list_path)
+            file_list = client.files.list(list_path)
         except Exception as err:
             _LOGGER.debug(
                 "file-manager list request failed for '%s' in %s: %s",
@@ -663,7 +686,7 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for item in file_list.items:
             if item.name == torrent_name:
                 try:
-                    ok = client.delete_file(item, is_directory=item.is_directory)
+                    ok = client.files.delete(item, is_directory=item.is_directory)
                 except Exception as err:
                     _LOGGER.warning(
                         "Delete request for '%s' in %s failed: %s",
@@ -711,6 +734,12 @@ class SonicBitCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         self._logged.add(key)
         _LOGGER.log(level, msg, *args)
+
+    def _record_error(self, torrent_hash: str, message: str) -> None:
+        """Remember the newest failure for the status sensor (see ``last_error``)."""
+        stamped = dt_util.now().strftime("%Y-%m-%d %H:%M")
+        self.last_error = f"{stamped}: {message}"
+        self._last_error_hash = torrent_hash
 
     def _notify_listeners(self) -> None:
         """Push the current status to all registered HA listeners."""

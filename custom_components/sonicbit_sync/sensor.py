@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, STATUS_IDLE
+from .const import DOMAIN
 from .coordinator import SonicBitCoordinator
 
 SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
@@ -75,4 +75,8 @@ class SonicBitSensor(CoordinatorEntity[SonicBitCoordinator], SensorEntity):
             return {
                 "currently_downloading": list(self.coordinator._downloading),
             }
+        if self.entity_description.key == "status":
+            # Why the last transfer failed, straight from the coordinator, so a
+            # user does not need the log to see "Error".
+            return {"last_error": self.coordinator.last_error}
         return None

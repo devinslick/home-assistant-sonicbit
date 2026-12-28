@@ -199,3 +199,43 @@ async def test_drive_listing_names_are_logged_for_live_diagnosis(setup_entry, li
     fake = make_fake(torrents_payload=_one_torrent_payload(1))
     await setup_entry(fake)
     assert any("My Drive root entries" in r.message for r in caplog.records if r.levelno == logging.DEBUG)
+
+
+async def test_status_sensor_exposes_last_error_and_clears_it(setup_entry, library, hass):
+    """Dylan's next test should be readable from the UI: the status sensor says why."""
+    url = "https://dl59.sonicb.it/file/dl2/part1"
+    bodies = {k: v for k, v in payloads.DOWNLOAD_BODIES.items() if k != url}
+    fake = make_fake(torrents_payload=_one_torrent_payload(0), bodies=bodies)
+    coordinator, _entry = await setup_entry(fake)
+
+    state = hass.states.get("sensor.sonicbit_status")
+    assert state.state == STATUS_ERROR
+    assert "HTTP 404" in state.attributes["last_error"]
+    assert "part1.bin" in state.attributes["last_error"]
+
+    fake.session.bodies[url] = payloads.DOWNLOAD_BODIES[url]
+    await coordinator.async_force_sync()
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.sonicbit_status")
+    assert state.state == STATUS_IDLE
+    assert state.attributes["last_error"] == ""
+
+
+def test_old_sdk_is_rejected_with_instructions(hass, monkeypatch):
+    """An instance that still has PyPI 0.4.0 must fail with a clear message, not an AttributeError."""
+    from custom_components.sonicbit_sync import coordinator as module
+
+    monkeypatch.setattr(module, "find_spec", lambda name: None)
+    coord = SonicBitCoordinator.__new__(SonicBitCoordinator)
+    coord._client = None
+    coord._email = "user@example.com"
+    coord._password = "not-a-real-password"
+    with pytest.raises(RuntimeError, match="0.5.1\\+ds.1 fork build"):
+        coord._get_client()
+
+
+def test_pinned_sdk_passes_the_guard():
+    from custom_components.sonicbit_sync import coordinator as module
+
+    assert module.find_spec("sonicbit.resources.downloads") is not None
